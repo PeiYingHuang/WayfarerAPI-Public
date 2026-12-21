@@ -60,6 +60,11 @@ public class ReceiptItemModel
 
     [JsonPropertyName("amount")]
     public decimal? Amount { get; set; }
+    [JsonPropertyName("discount")]
+
+    public decimal? Discount { get; set; }
+    [JsonIgnore]
+    public decimal? NetAmount => Amount is null ? null : Amount - (Discount ?? 0);
 
     [JsonPropertyName("description")]
     public string? Description { get; set; }

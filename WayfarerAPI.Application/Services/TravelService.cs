@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging;
 using WayfarerAPI.Application.DTOs;
+using WayfarerAPI.Application.Extensions;
 using WayfarerAPI.Application.Interfaces.Data;
 using WayfarerAPI.Application.Interfaces.QueryServices;
 using WayfarerAPI.Application.Interfaces.Repositories;
@@ -180,8 +181,8 @@ public sealed class TravelService : ITravelService
             Id = summary.Id,
             Title = summary.Title ?? string.Empty,
             Destination = summary.Destination,
-            StartDate = summary.StartDate?.ToString("yyyy-MM-dd"),
-            EndDate = summary.EndDate?.ToString("yyyy-MM-dd"),
+            StartDate = summary.StartDate.ToApiDate(),
+            EndDate = summary.EndDate.ToApiDate(),
             CreatedAt = summary.CreatedAt,
             AdultCount = summary.AdultCount,
             ChildCount = summary.ChildCount,

@@ -4,5 +4,5 @@ namespace WayfarerAPI.Application.Interfaces.Service;
 
 public interface IOcrService
 {
-    Task<OcrReceiptDto> ParseReceiptAsync(byte[] imageBytes, string? contentType, string? currency = null);
+    Task<OcrReceiptDto> ParseReceiptAsync(IReadOnlyList<(byte[] Bytes, string MimeType)> images, string? contentType, string? currency = null);
 }

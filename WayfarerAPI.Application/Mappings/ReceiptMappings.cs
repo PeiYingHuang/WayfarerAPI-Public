@@ -1,4 +1,5 @@
 using WayfarerAPI.Application.DTOs;
+using WayfarerAPI.Application.Extensions;
 using WayfarerAPI.Application.Models;
 
 namespace WayfarerAPI.Application.Mappings
@@ -10,7 +11,7 @@ namespace WayfarerAPI.Application.Mappings
             var receiptDto = new OcrReceiptDto() 
             {
                 MerchantName = receipt.MerchantName,
-                ConsumedAt = receipt.ConsumedAt?.ToString("yyyy-MM-dd HH:mm"),
+                ExpenseTime = receipt.ConsumedAt.ToApiDateTime(),
                 TotalAmount = receipt.TotalAmount
             };
             foreach(var i in receipt.Items)
@@ -20,6 +21,7 @@ namespace WayfarerAPI.Application.Mappings
                     Name = i.Name,
                     Quantity = i.Quantity,
                     Amount = i.Amount,
+                    Discount = i.Discount,
                     Description = i.Description ?? ""
                 });
             }

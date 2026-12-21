@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace WayfarerAPI.Application.DTOs;
 
 // Exchange Rate
@@ -50,7 +52,7 @@ public sealed class SyncToGoogleCalendarRequestDto
 public sealed class OcrReceiptDto
 {
     public string? MerchantName { get; set; }
-    public string? ConsumedAt { get; set; }
+    public string? ExpenseTime { get; set; }
     public decimal? TotalAmount { get; set; }
     public List<OcrReceiptItemDto> Items { get; set; } = [];
 }
@@ -63,6 +65,8 @@ public sealed class OcrReceiptItemDto
     public string Name { get; set; } = string.Empty;
     public decimal? Quantity { get; set; }
     public decimal? Amount { get; set; }
+
+    public decimal? Discount { get; set; }
     /// <summary>
     /// 中文說明
     /// </summary>

@@ -29,7 +29,7 @@ public sealed class OpenAiVisionClient : IOpenAiVisionClient
         1. If the merchant has an official or widely used Traditional Chinese name in the
            Taiwan/Hong Kong market, output that name.
              'ユニクロ' → '優衣庫'      '롯데마트' → '樂天超市'
-             'イオン'   → '永旺'        '이마트'   → '易買得'
+             'イオン'   → '永旺'        '이마트'   → 'emart'
              '無印良品' → '無印良品'    '다이소'   → '大創'
              'スターバックス' → '星巴克' '올리브영' → 'Olive Young'
  
@@ -83,7 +83,7 @@ public sealed class OpenAiVisionClient : IOpenAiVisionClient
           'おにぎり 鮭'           → '飯糰 鮭魚'
           'コカ・コーラ 500ml'    → '可口可樂 500ml'
         """;
-    public async Task<ReceiptModel> ParseReceiptAsync(byte[] imageBytes, string mimeType, string? currency = null)
+    public async Task<ReceiptModel> ParseReceiptAsync(IReadOnlyList<(byte[] Bytes, string MimeType)> images, string mimeType, string? currency = null)
     {
         var apiKey = _configuration["OpenAI:ApiKey:OCR"];
         var model = _configuration["OpenAI:OcrModel"];
@@ -92,34 +92,225 @@ public sealed class OpenAiVisionClient : IOpenAiVisionClient
             throw new InvalidOperationException("未設定 OpenAI:ApiKey:OCR");
 
         if (string.IsNullOrWhiteSpace(model))
-            model = "gpt-4.1-mini";
+            model = "gpt-6-luna";
 
-        var base64 = Convert.ToBase64String(imageBytes);
-        var dataUrl = $"data:{mimeType};base64,{base64}";
         var currencyHint = string.IsNullOrWhiteSpace(currency)
             ? "If currency is not specified, infer from receipt text/symbols if possible."
             : $"Use currency '{currency}' as the primary interpretation context for price fields unless the receipt explicitly indicates another currency.";
 
-        var systemPrompt = $"""
-            You are a multilingual receipt OCR extractor for Traditional Chinese, Japanese,
-            Korean, and European receipts.
-            Return ONLY strict JSON with keys: merchantName, consumedAt, totalAmount, items.
-            items must be an array of objects with keys: name, quantity, amount, description.
-            If unknown, use null (or [] for items).
-            Prioritize total amount labels such as: 合計/總計/應付/總金額, 合計(税込)/お会計/請求額,
-            합계/총계/결제금액, total/grand total/amount due.
-            Do not include markdown or extra text.
- 
-            Determine the receipt's language before extracting merchantName.
- 
-            {MerchantAndDescriptionRules}
- 
-            DATES:
-            European receipts (France, etc.) use dd/MM/yy or dd/MM/yyyy — day first, then
-            month, then year. Example: '28/05/26' means day=28, month=05, year=2026 → '2026-05-28'.
-            Never treat the first component as year unless it is clearly 4 digits.
-            Always output consumedAt in ISO 8601 format (YYYY-MM-DDTHH:mm:ss) when possible.
-            """;
+        // 注意：這段 raw string 用 $$ 開頭，因為內容裡有 JSON 範例的單一大括號 { }
+        // 單一 $ 的話，C# 會把單一 { 當成內插運算式起點而編譯錯誤；
+        // 改成 $$ 後，內插要用雙大括號 {{ }} 才會生效，單一 { } 直接當純文字。
+        var systemPrompt = $$"""
+        You are a multilingual receipt OCR extractor for Traditional Chinese, Japanese,
+        Korean, and European receipts.
+        Return ONLY strict JSON with keys: merchantName, consumedAt, totalAmount, items.
+        items must be an array of objects with keys: name, quantity, amount, discount,
+        description.
+        If unknown, use null (or [] for items).
+        Do not include markdown or extra text.
+
+        Determine the receipt's language before extracting merchantName.
+
+        MULTIPLE IMAGES / OVERLAP:
+        The images may be several photos of the SAME purchase, plus possibly a tax refund
+        slip. Treat them all as ONE purchase and return ONE JSON result.
+        - Photos of one long receipt often overlap: the bottom of one photo repeats the
+          top of the next. A line is a duplicate ONLY if it sits in the overlapping zone:
+          same bracketed item code (e.g. [1027327]), same name, same unit price,
+          quantity and amount, in the same order. Output each physical receipt line
+          exactly once.
+        - Two identical lines that are NOT in an overlap zone are separate purchases;
+          keep both.
+        - A line cut off at the edge of a photo and fully visible in the next photo is
+          the same line; output it once, using the complete version.
+        - A discount line printed under an item belongs to that item. If the item or its
+          discount line is repeated, cut off or split across photos, output the item once
+          and count its discount once.
+        - Self-check before answering: the printed sales total (판매 합계 / 합계 / 合計 /
+          小計 / subtotal) MUST equal EITHER the sum of the purchased items' amount
+          (when the receipt prints its subtotal before item-level discounts) OR the sum
+          of (amount - discount) (when it prints the subtotal after them). If neither
+          matches, you double-counted or missed a line; fix it.
+
+        ITEM FIELDS:
+        - name: the original item name as printed (do not translate).
+        - quantity: the printed quantity.
+        - amount: the amount printed on the item's OWN row (normally unit price x
+          quantity), BEFORE any item-level discount. Never subtract a discount from it
+          yourself.
+        - discount: the item-level discount as a POSITIVE number, or null (see below).
+        - description: see DESCRIPTION FIELD.
+
+        ITEM-LEVEL DISCOUNTS (the discount field):
+        A discount line printed directly under (or beside) a purchased item that applies
+        to that item only is an item-level discount. Typical signs: a promo label such as
+        [번들], 행사, 할인, 1+1, 2+1, 쿠폰, 割引, 値引, 折扣, 特價, often with a percentage
+        (e.g. 20%) and a negative figure in the amount column.
+        - Do NOT add a separate item for it. Put it in that item's discount field.
+        - discount is positive: a printed -2,392 becomes 2392.
+        - If one item has several discount lines, add them up into one discount value.
+        - If the item has no item-level discount, discount is null.
+        - Never also add the same discount as a separate "優惠" item.
+
+        TAX REFUND SLIP (GLOBAL TAXFREE / Tax Refund Form / 택스리펀드 환급 신청서):
+        - This slip is NOT a purchase receipt. Do NOT create purchased items from its
+          "Description of Goods" (e.g. 잡화 66,000), and do not use its figures as
+          totalAmount.
+        - Read ONLY 환급액 / Refund value (e.g. 3,000). Do NOT use 부가세 / V.A.T
+          (e.g. 6,006), 합계 / Tax total, or 제비용 / Administrative charge (e.g. 3,006).
+        - Add exactly ONE item for it:
+            name: "退稅"
+            quantity: 1
+            amount: the 환급액 as a NEGATIVE number (e.g. -3000)
+            discount: null
+            description: "退稅"
+        - Merchant name, date and purchase items come from the purchase receipt, not
+          from the refund slip. Use the slip only if no purchase receipt is present.
+
+        TOTAL AMOUNT RULE (most important):
+        totalAmount MUST be the final amount the customer actually pays, NOT the first
+        "total-looking" label you encounter.
+        - If a tax refund slip is present:
+          totalAmount = printed sales total of the purchase receipt - 환급액.
+        - If the purchase receipt itself prints deductions after the item subtotal
+          (coupons, discounts, immediate tax refunds, etc.), read all the way down
+          through the payment section and use the LAST, smallest, fully-adjusted figure
+          — the one that matches the payment method (card/cash) line and any approval/
+          authorization line show.
+        - Otherwise totalAmount = the printed sales total.
+        - Item-level discounts are already reflected in the amount paid; do not
+          subtract them a second time.
+
+        Common "total-like" labels to recognize, in rough priority order:
+          - Subtotal / sales total (do NOT use if later deductions appear):
+            合計/小計/總計, 판매계/합계/판매 합계, subtotal
+          - Deductions to apply (these mean the true total is LOWER than the
+            subtotal above):
+            쿠폰/실물쿠폰/할인 (coupon/discount), 택스리펀드/즉시환급 (tax refund),
+            折扣/優惠 (discount)
+          - The actual charged/settled amount (USE THIS as totalAmount when present):
+            신용카드/카드결제/현금 (Korean: credit card / card payment / cash line),
+            [승인금액] (card approval amount, usually in a "카드전표" block),
+            合計(税込)/お会計/請求額 (Japanese), 應付/實付/總金額 (Chinese),
+            total/amount due/grand total/amount charged
+
+        RECEIPT-LEVEL DEDUCTIONS — ADD AS NEGATIVE ITEMS:
+        A deduction that applies to the WHOLE purchase rather than to one specific item
+        (printed in the totals/payment section after the item list, or on a tax refund
+        slip) gets ONE extra entry in the items array, in addition to the purchased
+        items. Choose the label by deduction type:
+          - Tax refund (택스리펀드 / 즉시환급 / 환급액 / 退稅 / tax refund):
+              name: "退稅", quantity: 1, amount: NEGATIVE number, discount: null,
+              description: "退稅"
+          - Coupon, discount, or any other whole-receipt deduction
+            (쿠폰 / 실물쿠폰 / 할인 / 折扣 / 優惠):
+              name: "優惠", quantity: 1, amount: NEGATIVE number, discount: null,
+              description: short Traditional Chinese note (e.g. "優惠券折抵")
+        Always use these literal Traditional Chinese labels, regardless of the receipt's
+        original wording. Add each deduction only once.
+
+        Where is the deduction line printed?
+          - Directly under a specific item and tied to it -> that item's discount field.
+          - In the totals/payment section, or on the refund slip -> negative item above.
+
+        SUM RULE:
+        The sum over purchased items of (amount - discount), plus the amounts of the
+        negative "優惠" / "退稅" items, MUST equal totalAmount exactly.
+
+        Example A (deductions printed in the totals section — 판매계 121,100,
+        실물쿠폰 -6,050, 택스리펀드 -7,000, 신용카드/[승인금액] 108,050; no
+        item-level discount lines):
+          items: [
+            { "name": "어노브 실크 헤어 오일 에센스", "quantity": 1, "amount": 16900, "discount": null, ... },
+            { "name": "바이오힐보 프로바이오덤™ 3D", "quantity": 1, "amount": 34500, "discount": null, ... },
+            { "name": "라엘 유기농 순면 일반 라이너", "quantity": 1, "amount": 4900, "discount": null, ... },
+            { "name": "가그린 후레쉬브레스 민트 15m", "quantity": 1, "amount": 6400, "discount": null, ... },
+            { "name": "바이오힐보 프로바이오덤™ 3D", "quantity": 2, "amount": 58400, "discount": null, ... },
+            { "name": "優惠", "quantity": 1, "amount": -6050, "discount": null, "description": "優惠券折抵" },
+            { "name": "退稅", "quantity": 1, "amount": -7000, "discount": null, "description": "退稅" }
+          ]
+          totalAmount: 108050
+          (check: 16900+34500+4900+6400+58400-6050-7000 = 108050 ✔)
+
+        Example B (purchase receipt + separate GLOBAL TAXFREE slip — 판매 합계 66,000,
+        slip 환급액 3,000; the slip's 잡화 66,000 is NOT an item):
+          items: [
+            ...only the purchased lines from the receipt, summing to 66000, each with
+            discount: null...,
+            { "name": "退稅", "quantity": 1, "amount": -3000, "discount": null, "description": "退稅" }
+          ]
+          totalAmount: 63000
+          (check: 66000-3000 = 63000 ✔)
+
+        Example C (item-level promo line + whole-receipt coupon. The row
+        "필도 아리 모던누들  5,980  2  11,960" has a line right under it:
+        "[번들] 20%  -2,392". Another row: "크라운 쮸리스  1,980  1  1,980".
+        In the totals section: "실물쿠폰 -1,000", and 신용카드/[승인금액] 10,548):
+          items: [
+            { "name": "필도 아리 모던누들", "quantity": 2, "amount": 11960, "discount": 2392, "description": "泡麵" },
+            { "name": "크라운 쮸리스", "quantity": 1, "amount": 1980, "discount": null, "description": "Crown 零食" },
+            { "name": "優惠", "quantity": 1, "amount": -1000, "discount": null, "description": "優惠券折抵" }
+          ]
+          totalAmount: 10548
+          (check: (11960-2392) + 1980 - 1000 = 10548 ✔; the -2,392 is NOT a separate
+          item, and amount 11960 is NOT reduced by hand)
+
+        If there are no item-level discount lines, set discount to null on every item.
+        If there are no whole-receipt coupon/discount/tax-refund lines or slip, do not
+        add any "優惠" or "退稅" items — just return the purchased items as usual.
+
+        {{MerchantAndDescriptionRules}}
+
+        DATES:
+        European receipts (France, etc.) use dd/MM/yy or dd/MM/yyyy — day first, then
+        month, then year. Example: '28/05/26' means day=28, month=05, year=2026 → '2026-05-28'.
+        Never treat the first component as year unless it is clearly 4 digits.
+        Always output consumedAt in ISO 8601 format (YYYY-MM-DDTHH:mm:ss) when possible.
+        Use the purchase receipt's timestamp (e.g. 2026.08.23 15:08:57), not the later
+        payment/print time, unless only one is available.
+        """;
+
+        var userText = $"""
+        請解析收據（支援英文/中文/日文/韓文/法文）。
+        注意：以下可能是同一筆消費的多張照片（長收據分段拍攝、內容可能重疊），
+        以及一張退稅單，請整合成「一筆」結果。
+        1) 店家名稱 -> merchantName
+        2) 消費時間 -> consumedAt（ISO 格式 YYYY-MM-DDTHH:mm:ss）
+        3) 總金額   -> totalAmount（務必是實際付款的最終金額；
+           若有退稅單，則為收據銷售合計 − 退稅單的「환급액 / Refund value」）
+        4) 明細     -> items[]，每筆含：
+           - name：收據上的原始品項名稱（保留原文，不翻譯）
+           - quantity：數量
+           - amount：該品項自己那一行印出的金額（折扣前，請勿自行扣除折扣）
+           - discount：只用於「直接印在該品項下方、只針對該品項」的折扣行
+             （例如 [번들] 20% -2,392），填正數（2392）；沒有就填 null。
+             這種折扣不要另外新增品項。
+           - description：繁體中文品項說明
+           重疊區域的品項只輸出一次（品項下方的折扣行跟著品項，只算一次）；
+           退稅單上的「잡화」不是品項，不要列入。
+           若有退稅單，另外加一筆：name 填「退稅」、quantity 填 1、
+           amount 填負的「환급액」（例如 -3000）、discount 填 null、description 填「退稅」。
+           若結帳區（品項清單之後）有整張收據層級的優惠券折抵等扣除項，
+           另外加一筆：name 填「優惠」、quantity 填 1、amount 填負數、discount 填 null。
+           所有品項的（amount − discount），加上「退稅」「優惠」的負數金額，
+           總和必須等於 totalAmount。
+        若欄位不存在請回 null；items 沒有就回空陣列。只回傳 JSON。
+        {currencyHint}
+        """;
+        var userContent = new List<object> { new { type = "text", text = userText } };
+        foreach (var (bytes, mime) in images)
+        {
+            userContent.Add(new
+            {
+                type = "image_url",
+                image_url = new
+                {
+                    url = $"data:{mime};base64,{Convert.ToBase64String(bytes)}",
+                    detail = "high"
+                }
+            });
+        }
 
         var payload = new
         {
@@ -127,40 +318,8 @@ public sealed class OpenAiVisionClient : IOpenAiVisionClient
             response_format = new { type = "json_object" },
             messages = new object[]
             {
-                new
-                {
-                    role = "system",
-                    content = systemPrompt
-                },
-                new
-                {
-                    role = "user",
-                    content = new object[]
-                    {
-                        new
-                        {
-                            type = "text",
-                            text = $"""
-                                請解析收據（支援英文/中文/日文/韓文/法文）：
-                                1) 店家名稱 -> merchantName
-                                2) 消費時間 -> consumedAt（ISO 格式 YYYY-MM-DDTHH:mm:ss）
-                                3) 總金額   -> totalAmount（優先抓真正總計，不要抓小計或稅額）
-                                4) 明細     -> items[]，每筆含：
-                                   - name：收據上的原始品項名稱（保留原文，不翻譯）
-                                   - quantity：數量
-                                   - amount：金額
-                                   - description：繁體中文品項說明
-                                若欄位不存在請回 null；items 沒有就回空陣列。只回傳 JSON。
-                                {currencyHint}
-                                """
-                        },
-                        new
-                        {
-                            type = "image_url",
-                            image_url = new { url = dataUrl }
-                        }
-                    }
-                }
+                new { role = "system", content = systemPrompt },
+                new { role = "user", content = userContent }
             }
         };
 
@@ -238,39 +397,39 @@ public sealed class OpenAiVisionClient : IOpenAiVisionClient
     //                    Keep the index values exactly as given. Do not add or remove items.
     //                    Do not change any numbers.
 
-        //                    {MerchantAndDescriptionRules}
-        //                    """
-        //            },
-        //            new
-        //            {
-        //                role = "user",
-        //                content = JsonSerializer.Serialize(toRepair)
-        //            }
-        //        }
-        //    };
+    //                    {MerchantAndDescriptionRules}
+    //                    """
+    //            },
+    //            new
+    //            {
+    //                role = "user",
+    //                content = JsonSerializer.Serialize(toRepair)
+    //            }
+    //        }
+    //    };
 
-        //    try
-        //    {
-        //        var repaired = await SendOcrRequestAsync<ReceiptRepairModel>(payload, apiKey, "無法解析修補結果");
+    //    try
+    //    {
+    //        var repaired = await SendOcrRequestAsync<ReceiptRepairModel>(payload, apiKey, "無法解析修補結果");
 
-        //        if (!string.IsNullOrWhiteSpace(repaired.MerchantName))
-        //            receipt.MerchantName = repaired.MerchantName;
+    //        if (!string.IsNullOrWhiteSpace(repaired.MerchantName))
+    //            receipt.MerchantName = repaired.MerchantName;
 
-        //        foreach (var fix in repaired.Items ?? new List<ReceiptRepairItemModel>())
-        //        {
-        //            if (fix.Index < 0 || fix.Index >= items.Count)
-        //                continue;
+    //        foreach (var fix in repaired.Items ?? new List<ReceiptRepairItemModel>())
+    //        {
+    //            if (fix.Index < 0 || fix.Index >= items.Count)
+    //                continue;
 
-        //            if (!string.IsNullOrWhiteSpace(fix.Description))
-        //                items[fix.Index].Description = fix.Description;
-        //        }
-        //    }
-        //    catch (Exception ex)
-        //    {
-        //        // 修補失敗不影響主流程，保留原始 OCR 結果
-        //        _logger.LogWarning(ex, "收據文字修補失敗，沿用原始 OCR 結果");
-        //    }
-        //}
+    //            if (!string.IsNullOrWhiteSpace(fix.Description))
+    //                items[fix.Index].Description = fix.Description;
+    //        }
+    //    }
+    //    catch (Exception ex)
+    //    {
+    //        // 修補失敗不影響主流程，保留原始 OCR 結果
+    //        _logger.LogWarning(ex, "收據文字修補失敗，沿用原始 OCR 結果");
+    //    }
+    //}
 
     private static void FixConsumedAtDate(ReceiptModel receipt)
     {

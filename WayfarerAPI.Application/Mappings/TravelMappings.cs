@@ -1,4 +1,5 @@
 using WayfarerAPI.Application.DTOs;
+using WayfarerAPI.Application.Extensions;
 using WayfarerAPI.Application.Models;
 using WayfarerAPI.Domain.Entities;
 
@@ -37,8 +38,8 @@ public static class TravelMappings
         Id = travel.Id,
         Title = travel.Title,
         Destination = travel.Destination,
-        StartDate = travel.StartDate?.ToString("yyyy-MM-dd"),
-        EndDate = travel.EndDate?.ToString("yyyy-MM-dd"),
+        StartDate = travel.StartDate.ToApiDate(),
+        EndDate = travel.EndDate.ToApiDate(),
         ConsumptionCurrencyCode = travel.ConsumptionCurrencyCode,
         SettlementCurrencyCode = travel.SettlementCurrencyCode,
         CreatedBy = travel.CreatedBy,
@@ -49,8 +50,8 @@ public static class TravelMappings
             FlightNumber = f.FlightNumber,
             DepartureAirport = f.DepartureAirport,
             ArrivalAirport = f.ArrivalAirport,
-            DepartureAt = f.DepartureAt?.ToString("yyyy-MM-dd HH:mm"),
-            ArrivalAt = f.ArrivalAt?.ToString("yyyy-MM-dd HH:mm"),
+            DepartureAt = f.DepartureAt.ToApiDateTime(),
+            ArrivalAt = f.ArrivalAt.ToApiDateTime(),
             Direction = f.Direction
         }).ToList(),
         Members = members.Select(m => new TravelMemberDto

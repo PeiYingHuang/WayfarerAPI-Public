@@ -18,14 +18,15 @@ public sealed class OcrService : IOcrService
         _logger = logger;
     }
 
-    public async Task<OcrReceiptDto> ParseReceiptAsync(byte[] imageBytes, string? contentType, string? currency = null)
+    public async Task<OcrReceiptDto> ParseReceiptAsync(IReadOnlyList<(byte[] Bytes, string MimeType)> images, 
+        string? contentType, string? currency = null)
     {
-        if (imageBytes.Length == 0)
+        if (images.Count == 0)
             throw new ArgumentException("請上傳圖片");
 
         var mimeType = NormalizeMimeType(contentType);
         var normalizedCurrency = NormalizeCurrency(currency);
-        var receipt = await _openAiVisionClient.ParseReceiptAsync(imageBytes, mimeType, normalizedCurrency);
+        var receipt = await _openAiVisionClient.ParseReceiptAsync(images, mimeType, normalizedCurrency);
         _logger.LogInformation("receipt: {0}", JsonConvert.SerializeObject(receipt));
         return ReceiptMappings.ToDto(receipt);
     }
